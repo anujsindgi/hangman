@@ -17,8 +17,8 @@ def read_data():
     return X_final, y_final
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Train Hangman LSTM with Attention Model")
-    parser.add_argument("--model_name", type=str, default="lstm_attn", help="Model name to use")
+    parser = argparse.ArgumentParser(description="Train Hangman Transformer Model")
+    parser.add_argument("--model_name", type=str, default="transformer", help="Model name to use")
     parser.add_argument("--epochs", type=int, default=5, help="Number of training epochs")
     parser.add_argument("--batch_size", type=int, default=2048, help="Batch size for training")
     parser.add_argument("--lr", type=float, default=0.001, help="Learning rate")
@@ -26,7 +26,7 @@ def parse_args():
     parser.add_argument("--hidden_dim", type=int, default=64, help="Hidden dimension")
     parser.add_argument("--num_layers", type=int, default=2, help="Number of LSTM layers")
     parser.add_argument("--dropout", type=float, default=0.3, help="Dropout rate")
-    parser.add_argument("--input_vocab_size", type=int, default=27, help="Input vocabulary size") #26 alphabest + 1 for '_'
+    parser.add_argument("--input_vocab_size", type=int, default=28, help="Input vocabulary size") #26 alphabest + 1 for '_'
     parser.add_argument("--output_vocab_size", type=int, default=26, help="Output vocabulary size") #26 alphabest
     parser.add_argument("--train_size", type=int, default=3000000, help="Length of training data")
     return parser.parse_args()
