@@ -1,34 +1,45 @@
 # Hangman Letter Predictor
 
-A deep learning project that predicts the next best letter to guess in the Hangman word game using LSTM, Transformer, and CNN-GRU architectures with MLflow experiment tracking.
+A deep learning project that predicts the next best letter to guess in the Hangman word game using LSTM, Transformer, and CNN-GRU architectures with MLflow experiment tracking and API serving.
 
 ## Overview
 
-This project trains neural networks to learn patterns in English words and predict which letters are most likely to appear given a partially revealed word pattern. The model outputs probabilities for all 26 letters, enabling strategic letter selection in Hangman gameplay.
+This project trains neural networks to learn patterns in English words and predict which letters are most likely to appear given a partially revealed word pattern and game state (correct/wrong guesses). The model outputs probabilities for all 26 letters, enabling strategic letter selection in Hangman gameplay.
 
 ## Project Structure
 
 ```
 .
 ├── dataset_creation.py      # Generate training data from word dictionary
-├── train.py                 # Training pipeline with MLflow logging
-├── eval.py                  # Evaluation pipeline with batch-level metrics
+├── train.py                 # Training pipeline with MLflow logging (chunked data)
+├── eval.py                  # Evaluation pipeline with batch-level metrics (chunked data)
 ├── models.py                # LSTM, Transformer, and CNN-GRU-Attention architectures
+├── inference.py             # Utility functions for encoding and inference
+├── api.py                   # FastAPI server for model serving
+├── ui.py                    # Streamlit UI for interactive predictions
 ├── data/
 │   ├── words_250000_train.txt   # Dictionary of ~250k English words
-│   ├── X_final.pt               # Encoded word patterns (input features)
-│   └── y_final.pt               # Multi-label letter targets
-├── model/
-│   └── hangman_lstm.pth         # Pre-trained model weights
+│   └── chunks/                  # Chunked training data
+│       ├── X_word_*.pt          # Encoded masked word patterns
+│       ├── X_correct_*.pt       # Correct guessed letters (26-dim binary vectors)
+│       ├── X_wrong_*.pt         # Wrong guessed letters (26-dim binary vectors)
+│       └── y_final_*.pt         # Multi-label letter targets (26-dim binary vectors)
+├── artifacts/
+│   └── hangman_ckpt.pt          # Trained model checkpoint with config
 └── __pycache__/
 ```
 
 ## Features
 
 - **Multiple Model Architectures**:
-  - **LSTM** (`lstm`): Bidirectional LSTM with embedding, mean pooling over sequence
-  - **Transformer** (`transformer`): Transformer encoder with positional encoding, masked mean pooling, GELU activation
-  - **CNN-GRU-Attention** (`cnn_gru_attn`): Parallel 1D convolutions (kernel sizes 3 & 5) → GRU → attention-based pooling
+  - **LSTM** (`lstm`): Bidirectional LSTM with embedding, masked mean pooling over sequence, conditioned on game state
+  - **Transformer** (`transformer`): Transformer encoder with positional encoding, masked mean pooling, GELU activation, conditioned on game state
+  - **CNN-GRU-Attention** (`cnn_gru_attn`): Parallel 1D convolutions (kernel sizes 3 & 5) → Bidirectional GRU → attention-based pooling, conditioned on game state
+
+- **Game State Conditioning**: All models take as input:
+  - Partially revealed word (masked with '\_' for unknown letters)
+  - Vector of previously guessed correct letters (26-dim binary)
+  - Vector of previously guessed wrong letters (26-dim binary)
 
 - **MLflow Integration**: Comprehensive experiment tracking with:
   - Parameter logging (model hyperparameters)
@@ -36,7 +47,10 @@ This project trains neural networks to learn patterns in English words and predi
   - Validation metrics (loss, top-1 & top-3 hit rates per batch)
   - Model artifact versioning
 
-- **Multi-label Learning**: Models predict which letters can appear in a word (not just binary classification)
+- **Multi-label Learning**: Models predict which letters can appear in a word (multi-hot binary classification)
+
+- **API Serving**: FastAPI endpoint for model inference
+- **Interactive UI**: Streamlit web interface for real-time predictions
 
 ## Setup
 
@@ -54,7 +68,7 @@ This project trains neural networks to learn patterns in English words and predi
 cd /path/to/Hangman
 
 # Install dependencies
-pip install torch mlflow tqdm
+pip install torch mlflow tqdm fastapi uvicorn streamlit requests
 ```
 
 ## Usage
@@ -65,7 +79,7 @@ pip install torch mlflow tqdm
 python dataset_creation.py
 ```
 
-Generates `X_final.pt` and `y_final.pt` from the word dictionary.
+Generates chunked training data files in `data/chunks/` from the word dictionary.
 
 ### 2. Train Model
 
@@ -95,27 +109,59 @@ python eval.py
 python eval.py --model_name lstm
 ```
 
+### 4. Run API Server
+
+```bash
+# Start FastAPI server on http://localhost:8000
+uvicorn api:app --reload
+```
+
+API endpoints:
+
+- `GET /health` - Health check
+- `POST /predict` - Get top-k letter predictions
+
+Example request:
+
+```json
+{
+  "masked_word": "a__le",
+  "top_k": 5,
+  "banned_letters": []
+}
+```
+
+### 5. Run Streamlit UI
+
+```bash
+# Start Streamlit app (requires API server running)
+streamlit run ui.py
+```
+
+Open http://localhost:8501 in your browser for interactive predictions.
+
 ## Training Arguments
 
-| Argument              | Type  | Default   | Description                                            |
-| --------------------- | ----- | --------- | ------------------------------------------------------ |
-| `--model_name`        | str   | `lstm`    | Model to use: `lstm`, `transformer`, or `cnn_gru_attn` |
-| `--epochs`            | int   | 5         | Number of training epochs                              |
-| `--batch_size`        | int   | 2048      | Batch size for training/evaluation                     |
-| `--lr`                | float | 0.001     | Learning rate                                          |
-| `--embed_dim`         | int   | 32        | Embedding dimension                                    |
-| `--hidden_dim`        | int   | 64        | LSTM hidden dimension                                  |
-| `--num_layers`        | int   | 2         | Number of LSTM layers                                  |
-| `--dropout`           | float | 0.3       | Dropout rate                                           |
-| `--input_vocab_size`  | int   | 27        | Input vocab (26 letters + 1 for '\_')                  |
-| `--output_vocab_size` | int   | 26        | Output vocab (26 letters)                              |
-| `--train_size`        | int   | 3,000,000 | Number of training samples                             |
+| Argument              | Type  | Default               | Description                                            |
+| --------------------- | ----- | --------------------- | ------------------------------------------------------ |
+| `--model_name`        | str   | `transformer`         | Model to use: `lstm`, `transformer`, or `cnn_gru_attn` |
+| `--epochs`            | int   | 5                     | Number of training epochs                              |
+| `--batch_size`        | int   | 2048                  | Batch size for training/evaluation                     |
+| `--lr`                | float | 0.001                 | Learning rate                                          |
+| `--embed_dim`         | int   | 64                    | Embedding dimension                                    |
+| `--hidden_dim`        | int   | 128                   | Hidden dimension                                       |
+| `--num_layers`        | int   | 2                     | Number of layers                                       |
+| `--dropout`           | float | 0.3                   | Dropout rate                                           |
+| `--input_vocab_size`  | int   | 28                    | Input vocab (PAD + '\_' + a-z = 28)                    |
+| `--output_vocab_size` | int   | 26                    | Output vocab (a-z = 26)                                |
+| `--chunks_dir`        | str   | `./data/chunks`       | Directory containing chunked training data             |
+| `--max_chunks`        | int   | 60 (train) / 8 (eval) | Limit chunks used (debug). -1 = all                    |
 
 ## Evaluation Metrics
 
 - **Loss**: Binary Cross-Entropy with Logits Loss
-- **Top-1 Hit Rate**: Percentage of words where the top-predicted letter is correct
-- **Top-3 Hit Rate**: Percentage of words where the top-3 predictions contain a correct letter
+- **Top-1 Hit Rate**: Percentage of samples where the top-predicted letter is in the target set
+- **Top-3 Hit Rate**: Percentage of samples where the top-3 predictions contain a target letter
 
 ## MLflow Tracking
 
@@ -134,42 +180,51 @@ Then open http://localhost:5000 to view:
 
 ## Data Format
 
-### Input (X_final.pt)
+### Chunked Data Files
 
-- Shape: `(N, seq_len)` where N is number of samples
-- Values: Integer-encoded characters (0=padding, 1-26=letters, 27='\_')
+Training data is stored in chunks for memory efficiency:
+
+**X*word*\*.pt**
+
+- Shape: `(N, seq_len)` where N is number of samples, seq_len=28
+- Values: Integer-encoded characters (0=PAD, 1='\_', 2-27=a-z)
 - Represents partially revealed words with '\_' for unknown letters
 
-### Output (y_final.pt)
+**X*correct*\*.pt**
+
+- Shape: `(N, 26)`
+- Values: Binary (0 or 1) for each letter a-z
+- 1 indicates that letter has been correctly guessed
+
+**X*wrong*\*.pt**
+
+- Shape: `(N, 26)`
+- Values: Binary (0 or 1) for each letter a-z
+- 1 indicates that letter has been incorrectly guessed
+
+**y*final*\*.pt**
 
 - Shape: `(N, 26)`
 - Values: Binary labels (0 or 1) for each letter a-z
-- 1 indicates that letter appears in the word
+- 1 indicates that letter appears in the word (target to predict)
 
 ## Model Architecture Details
 
 ### LSTM
 
-- Embedding layer → Bidirectional LSTM → Mean pooling over sequence → Fully connected output
-- Does not use `num_layers` parameter (single layer used)
+- Embedding layer → Bidirectional LSTM → Masked mean pooling → Concatenate with game state vectors → FC layers with ReLU → Output
+- Input: x_word (masked word), x_wrong (wrong guesses), x_correct (correct guesses)
+- Game state vectors allow the model to adapt based on previous guesses
 
 ### Transformer
 
-- Embedding layer → Positional encoding → Transformer encoder (configurable layers) → Masked mean pooling → FC layers with GELU activation
+- Embedding layer → Positional encoding → Transformer encoder (configurable layers) → Masked mean pooling → Concatenate with game state vectors → FC layers with GELU → Output
 - Supports: `nhead` (default 4), `dim_ff` (default 4×embed_dim), `max_len` (default 28) via kwargs
 
 ### CNN-GRU-Attention
 
-- Embedding → Parallel 1D convolutions (kernel 3, 5) → Bidirectional GRU → Attention weights → Context pooling → FC layers with ReLU activation
+- Embedding → Parallel 1D convolutions (kernel 3, 5) → Bidirectional GRU → Attention-weighted pooling → Concatenate with game state vectors → FC layers with ReLU → Output
 - Uses masked attention to ignore padding tokens
-
-## Model Performance
-
-Current best model architectures:
-
-- LSTM: Fast inference, good baseline
-- Transformer: Parallelizable, captures long-range dependencies, masked attention handles padding
-- CNN-GRU-Attention: Hybrid approach combining local pattern detection with sequential modeling
 
 ## Example Workflow
 
@@ -177,31 +232,24 @@ Current best model architectures:
 # 1. Create dataset from word list
 python dataset_creation.py
 
-# 2. Train models with different architectures
-python train.py --model_name lstm --epochs 5
+# 2. Train model with Transformer architecture
 python train.py --model_name transformer --epochs 5
-python train.py --model_name cnn_gru_attn --epochs 5
 
-# 3. Evaluate each model
-python eval.py --model_name lstm
+# 3. Evaluate the model
 python eval.py --model_name transformer
-python eval.py --model_name cnn_gru_attn
 
-# 4. Compare results in MLflow UI
+# 4. Start API server
+uvicorn api:app --reload
+
+# 5. In a new terminal, start Streamlit UI
+streamlit run ui.py
+
+# 6. View results in MLflow UI (optional)
 mlflow ui
 ```
 
-## Notes
+Then:
 
-- Training uses first 3M samples; validation uses next 20% of data
-- Models are saved in `./model/` directory
-- MLflow experiment data stored in `./mlruns/`
-- GPU support via Apple MPS, CUDA, or CPU fallback
-
-## Future Improvements
-
-- Add more sophisticated attention mechanisms
-- Implement curriculum learning
-- Add character-level bidirectional modeling
-- Experiment with contrastive learning approaches
-- Deploy as REST API for interactive Hangman solver
+- Open http://localhost:8501 to use the Streamlit UI
+- Or send requests to http://localhost:8000/predict via the API
+- Compare runs at http://localhost:5000 (MLflow)
