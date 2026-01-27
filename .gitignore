@@ -1,6 +1,7 @@
 .ipynb_checkpoints
 data/X_final.pt
 data/y_final.pt
+data/chunks/
 .DS_Store
 mlruns/
 *.pth
