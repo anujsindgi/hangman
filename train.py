@@ -1,58 +1,70 @@
 import argparse
+import glob
+import os
+import tqdm
 import torch
 from torch.utils.data import TensorDataset, DataLoader
-import tqdm
 import mlflow
+
 from models import build_model
+
 
 def get_device():
     if torch.backends.mps.is_available():
         return torch.device("mps")
     return torch.device("cpu")
 
-def read_data():
-    #Read X_final, y_final to disk
-    X_final = torch.load("./data/X_final.pt")
-    y_final = torch.load("./data/y_final.pt")
-    return X_final, y_final
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Train Hangman LSTM with Attention Model")
-    parser.add_argument("--model_name", type=str, default="transformer", help="Model name to use")
-    parser.add_argument("--epochs", type=int, default=5, help="Number of training epochs")
-    parser.add_argument("--batch_size", type=int, default=2048, help="Batch size for training")
-    parser.add_argument("--lr", type=float, default=0.001, help="Learning rate")
-    parser.add_argument("--embed_dim", type=int, default=32, help="Embedding dimension")
-    parser.add_argument("--hidden_dim", type=int, default=64, help="Hidden dimension")
-    parser.add_argument("--num_layers", type=int, default=2, help="Number of LSTM layers")
-    parser.add_argument("--dropout", type=float, default=0.3, help="Dropout rate")
-    parser.add_argument("--input_vocab_size", type=int, default=28, help="Input vocabulary size") #26 alphabest + 1 for '_'
-    parser.add_argument("--output_vocab_size", type=int, default=26, help="Output vocabulary size") #26 alphabest
-    parser.add_argument("--train_size", type=int, default=3000000, help="Length of training data")
+    parser = argparse.ArgumentParser(description="Train Hangman Model (chunked)")
+
+    parser.add_argument("--model_name", type=str, default="transformer")
+    parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument("--batch_size", type=int, default=2048)
+    parser.add_argument("--lr", type=float, default=1e-3)
+
+    parser.add_argument("--embed_dim", type=int, default=64)
+    parser.add_argument("--hidden_dim", type=int, default=128)
+    parser.add_argument("--num_layers", type=int, default=2)
+    parser.add_argument("--dropout", type=float, default=0.3)
+
+    parser.add_argument("--input_vocab_size", type=int, default=28)   # PAD + '_' + a-z
+    parser.add_argument("--output_vocab_size", type=int, default=26)  # a-z only
+
+    parser.add_argument("--chunks_dir", type=str, default="./data/chunks")
+    parser.add_argument("--max_chunks", type=int, default=60, help="Limit chunks used (debug). -1 = all")
 
     return parser.parse_args()
+
+
+def list_chunk_ids(chunks_dir):
+    paths = sorted(glob.glob(os.path.join(chunks_dir, "X_word_*.pt")))
+    chunk_ids = [os.path.basename(p).split("_")[-1].split(".")[0] for p in paths]
+    return chunk_ids
+
+
+def load_chunk(chunks_dir, cid):
+    X_word = torch.load(os.path.join(chunks_dir, f"X_word_{cid}.pt"), map_location="cpu")
+    X_correct = torch.load(os.path.join(chunks_dir, f"X_correct_{cid}.pt"), map_location="cpu")
+    X_wrong = torch.load(os.path.join(chunks_dir, f"X_wrong_{cid}.pt"), map_location="cpu")
+    y_final = torch.load(os.path.join(chunks_dir, f"y_final_{cid}.pt"), map_location="cpu")
+    return X_word, X_correct, X_wrong, y_final
+
 
 def main():
     args = parse_args()
     device = get_device()
     print(f"Using device: {device}")
 
-    # Setup MLflow experiment and run
-    mlflow.set_experiment("hangman_multilabel")
+    # ---- MLflow ----
+    mlflow.set_experiment("hangman_multilabel_chunked")
+
     with mlflow.start_run(run_name=args.model_name):
         mlflow.log_params(vars(args))
 
-        X_final, y_final = read_data()
-
-        # Training setup - limiting to first 3 million samples for training
-        train_size = args.train_size
-        X_train = X_final[:train_size].to(device, dtype=torch.int32)
-        y_train = y_final[:train_size].to(device, dtype=torch.float32)
-
-        train_dataset = TensorDataset(X_train, y_train)
-        train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True)
-
-        model = build_model(model_name=args.model_name,
+        # ---- Build model once ----
+        model = build_model(
+            model_name=args.model_name,
             input_vocab_size=args.input_vocab_size,
             output_vocab_size=args.output_vocab_size,
             embed_dim=args.embed_dim,
@@ -62,32 +74,82 @@ def main():
         ).to(device)
 
         criterion = torch.nn.BCEWithLogitsLoss()
-        optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
 
-        # Training loop
+        chunk_ids = list_chunk_ids(args.chunks_dir)
+        if len(chunk_ids) == 0:
+            raise FileNotFoundError(f"No chunk files found in {args.chunks_dir}")
+
+        if args.max_chunks != -1:
+            chunk_ids = chunk_ids[:args.max_chunks]
+
+        print(f"Found {len(chunk_ids)} chunks")
+
+        global_step = 0
+
+        # ---- Train ----
         for epoch in range(args.epochs):
             model.train()
-            total_loss = 0
-            for batch_x, batch_y in tqdm.tqdm(train_loader, desc=f"Epoch {epoch+1}/{args.epochs}"):
-                optimizer.zero_grad()
-                logits = model(batch_x)
-                loss = criterion(logits, batch_y)
-                loss.backward()
-                optimizer.step()
-                total_loss += loss.item()
-            
-            avg_loss = total_loss / len(train_loader)
-            print(f"Epoch {epoch+1} - Loss: {avg_loss:.4f}")
-            
-            # Log metrics to MLflow
-            mlflow.log_metric("loss", avg_loss, step=epoch)
-        
-        # Save model
-        model_path = f"./model/hangman_{args.model_name}.pth"
-        torch.save(model.state_dict(), model_path)
-        mlflow.log_artifact(model_path, artifact_path="model")
+            epoch_loss_sum = 0.0
+            epoch_batches = 0
 
-        print("Training completed and model saved.")
+            for cid in tqdm.tqdm(chunk_ids, desc=f"Epoch {epoch+1}/{args.epochs} - chunks"):
+                X_word, X_correct, X_wrong, y_final = load_chunk(args.chunks_dir, cid)
+
+                # Dataset + Loader (keep num_workers=0 on Mac)
+                ds = TensorDataset(X_word, X_correct, X_wrong, y_final)
+                loader = DataLoader(
+                    ds,
+                    batch_size=args.batch_size,
+                    shuffle=True,
+                    num_workers=0
+                )
+
+                for batch_word, batch_correct, batch_wrong, batch_y in loader:
+                    batch_word = batch_word.to(device).int()          # embedding indices
+                    batch_correct = batch_correct.to(device).float()
+                    batch_wrong = batch_wrong.to(device).float()
+                    batch_y = batch_y.to(device).float()
+
+                    optimizer.zero_grad()
+
+                    # your model must support these inputs
+                    logits = model(batch_word, batch_wrong, batch_correct)
+
+                    loss = criterion(logits, batch_y)
+                    loss.backward()
+                    optimizer.step()
+
+                    epoch_loss_sum += loss.item()
+                    epoch_batches += 1
+
+                    # optional: log batch loss sometimes
+                    if global_step % 200 == 0:
+                        mlflow.log_metric("batch_loss", loss.item(), step=global_step)
+
+                    global_step += 1
+
+            avg_epoch_loss = epoch_loss_sum / max(epoch_batches, 1)
+            print(f"Epoch {epoch+1} - Train Loss: {avg_epoch_loss:.4f}")
+
+            mlflow.log_metric("train_loss", avg_epoch_loss, step=epoch)
+
+        # ---- Save checkpoint ----
+        os.makedirs("./artifacts", exist_ok=True)
+
+        ckpt = {
+            "model_name": args.model_name,
+            "model_state": model.state_dict(),
+            "config": vars(args),
+        }
+
+        ckpt_path = "./artifacts/hangman_ckpt.pt"
+        torch.save(ckpt, ckpt_path)
+
+        mlflow.log_artifact(ckpt_path, artifact_path="checkpoints")
+
+        print("Training complete. Saved:", ckpt_path)
+
 
 if __name__ == "__main__":
     main()
